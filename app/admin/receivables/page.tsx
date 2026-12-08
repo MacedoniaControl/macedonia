@@ -28,6 +28,7 @@ import { AlertCard } from "@/components/ui/AlertCard";
 import { Button } from "@/components/ui/Button";
 import { fmtUsd, fmtUsdCentavos } from "@/lib/ux/format";
 import { BotonDescargar } from "@/components/ui/BotonDescargar";
+import { ReporteCobrarPdf } from "@/components/finanzas/ReporteCobrarPdf";
 import { ProveedorExportar, useExportable } from "@/lib/ux/exportar";
 import { fechaVista, textoCelda } from "@/lib/ux/tabla-export";
 import { buscarEnCartera, agruparPorCliente, type ClienteCartera } from "@/lib/finanzas/cartera";
@@ -397,6 +398,10 @@ function CuentasPorCobrar() {
               <InterruptorEliminar empresa={empresaKey} habilitado={habilitadoEliminar}
                 onCambio={(t) => { setExito(t); setRecarga((n) => n + 1); }} />
             )}
+            <ReporteCobrarPdf empresa={empresaKey} cuentas={conSaldo} detalle={[
+              filtroClase === "todas" ? "Todas las clases" : `Clase: ${CLASES.find((x) => x.id === filtroClase)?.label ?? filtroClase}`,
+              cartera === "todas" ? "Cartera: consolidado" : cartera === "propia" ? `Cartera propia de ${empresaNombre}` : `Vendedores externos${vendedorSel ? `: ${vendedorSel}` : ""}`,
+            ]} />
             <BotonDescargar empresa={empresaKey} />
           </div>
         }
