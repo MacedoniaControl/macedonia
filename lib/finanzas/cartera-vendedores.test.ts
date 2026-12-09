@@ -36,3 +36,14 @@ test("cada cartera por separado: la propia primero, después los vendedores por 
   assert.equal(r[0].id, "propia");
   assert.equal(r[0].externa, false);
 });
+
+test("una cuenta liquidada con saldo pendiente no suma en las tarjetas ni en el consolidado", () => {
+  const cs = [
+    { saldo: 100, dias: -10, vendedorExterno: null, contraparte: "A", estado: "abierta" },
+    { saldo: 40, dias: -20, vendedorExterno: null, contraparte: "B", estado: "liquidada" },
+    { saldo: 60, dias: 2, vendedorExterno: "Pedro", contraparte: "C", estado: "abierta" },
+  ];
+  assert.deepEqual(resumenCartera(cs), { total: 160, vencido: 100, porVencer: 60, vencidas: 1 });
+  const r = porCartera(cs, "Sumigases");
+  assert.deepEqual(r.map((x) => [x.nombre, x.resumen.total, x.parte]), [["Sumigases", 100, 62.5], ["Pedro", 60, 37.5]]);
+});

@@ -1,7 +1,11 @@
 "use client";
 
-// «Reporte PDF» de Cuentas por Cobrar: cuánto debe cada cliente por lo emitido
-// en la semana, el mes o el año elegido, y el total de la cartera al final.
+// «Reporte PDF» de Cuentas por Cobrar: cuánto debía cada cliente al cierre de
+// la semana, el mes o el año elegido, y el total de la cartera al final.
+//
+// Antes de emitirlo se ve la vista previa con las mismas cifras del PDF y el
+// lapso al que corresponden (pedido del usuario, 08-12-2026). Del período en
+// curso, el total tiene que ser el «Total por Cobrar» del panel.
 // La lógica vive en lib/finanzas/reporte-cobrar.ts; el PDF lo dibuja tablaPdf.
 
 import { useState } from "react";
@@ -10,15 +14,21 @@ import { Button } from "@/components/ui/Button";
 import { useSesion } from "@/components/auth/SesionProvider";
 import { EMPRESAS, isEmpresaId } from "@/lib/ux/empresas";
 import { fmtUsd } from "@/lib/ux/format";
+import { useCarga } from "@/lib/ux/use-carga";
+import { CASI_CERO } from "@/lib/ux/decimales";
 import { ahoraCaracas, nombreArchivo, textoCelda, type TablaExport } from "@/lib/ux/tabla-export";
-import { periodoDe, reporteCobrar, type CuentaReporte, type TipoPeriodo } from "@/lib/finanzas/reporte-cobrar";
+import { abonosPosterioresA } from "@/lib/finanzas/cuentas-db";
+import { corteDe, periodoDe, reporteCobrar, type CuentaReporte, type TipoPeriodo } from "@/lib/finanzas/reporte-cobrar";
 
 const hoyCaracas = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Caracas" }).format(new Date());
+const f = (iso: string) => textoCelda(iso, "fecha");
 
-export function ReporteCobrarPdf({ empresa, cuentas, detalle }: {
+export function ReporteCobrarPdf({ empresa, cuentas, totalPanel, detalle }: {
   empresa: string;
   /** Las cuentas con los filtros de la pantalla (clase y cartera) ya aplicados. */
   cuentas: CuentaReporte[];
+  /** El «Total por Cobrar» que muestra el panel, para compararlo. */
+  totalPanel: number;
   /** Qué filtros de la pantalla se aplicaron, para el encabezado del PDF. */
   detalle: string[];
 }) {
@@ -29,34 +39,42 @@ export function ReporteCobrarPdf({ empresa, cuentas, detalle }: {
   const [error, setError] = useState<string | null>(null);
   const emp = isEmpresaId(empresa) ? EMPRESAS[empresa] : null;
 
-  const periodo = periodoDe(tipo, fecha || hoyCaracas());
-  const rep = reporteCobrar(cuentas, periodo);
+  const hoy = hoyCaracas();
+  const periodo = periodoDe(tipo, fecha || hoy);
+  const corte = corteDe(periodo, hoy);
+  const enCurso = corte === hoy;
+  // Para un cierre pasado hacen falta los abonos posteriores; del período en curso, no.
+  const abonos = useCarga(`abonos-despues:${empresa}:${enCurso ? "hoy" : corte}`,
+    () => (enCurso ? Promise.resolve([]) : abonosPosterioresA(empresa, "cobrar", corte)));
+  const listo = enCurso || !!abonos.datos;
+  const rep = reporteCobrar(cuentas, corte, hoy, abonos.datos ?? []);
+  const lapso = `${periodo.etiqueta}: del ${f(periodo.desde)} al ${f(periodo.hasta)}`;
+  const queEs = enCurso
+    ? `Deuda a hoy ${f(corte)}: el período no ha terminado.`
+    : `Deuda al cierre del ${f(corte)}.`;
+  const cuadra = Math.abs(rep.total.saldo - totalPanel) < 0.005;
 
   async function descargar() {
-    if (!emp) return;
+    if (!emp || !listo) return;
     setYendo(true); setError(null);
     try {
       const tabla: TablaExport = {
         modulo: "",
         seccion: `Reporte CxC ${periodo.etiqueta}`,
         titulo: "Reporte de Cuentas por Cobrar",
-        detalle: [
-          `${periodo.etiqueta} (emitidas del ${textoCelda(periodo.desde, "fecha")} al ${textoCelda(periodo.hasta, "fecha")})`,
-          ...detalle,
-          `Vencido ${textoCelda(rep.total.vencido, "usd")}`,
-        ],
+        detalle: [lapso, queEs, ...detalle, `Vencido al ${f(corte)}: ${textoCelda(rep.total.vencido, "usd")}`],
         columnas: [
           { titulo: "Cliente" }, { titulo: "Documentos", tipo: "num" }, { titulo: "Monto", tipo: "usd" },
           { titulo: "Abonado", tipo: "usd" }, { titulo: "Debe", tipo: "usd" },
         ],
-        filas: rep.filas.map((f) => [f.cliente, f.documentos, f.monto, f.abonado, f.saldo]),
+        filas: rep.filas.map((x) => [x.cliente, x.documentos, x.monto, x.abonado, x.saldo]),
         totales: [`Total · ${rep.total.clientes} cliente(s)`, rep.total.documentos, rep.total.monto, rep.total.abonado, rep.total.saldo],
-        nota: "Montos en USD. Solo documentos pendientes emitidos en el período; «Debe» es el monto menos lo abonado.",
+        nota: `Montos en USD. Lo que cada cliente debía al ${f(corte)}, emitido en cualquier fecha hasta ese día; «Debe» es el monto menos lo abonado hasta entonces. Las cuentas liquidadas no se deben.`,
       };
-      const { fecha: hoy, fechaHora } = ahoraCaracas();
+      const { fecha: dia, fechaHora } = ahoraCaracas();
       const arch = await import("@/lib/ux/tabla-archivos");
       const blob = await arch.tablaPdf(tabla, { empresa: emp.nombre, rif: emp.rif, generado: fechaHora, por: sesion?.nombre ?? "—" });
-      arch.descargarBlob(blob, nombreArchivo(tabla, emp.nombreCorto, hoy, "pdf"));
+      arch.descargarBlob(blob, nombreArchivo(tabla, emp.nombreCorto, dia, "pdf"));
     } catch (e) {
       setError(`No se pudo generar el PDF: ${(e as Error).message}`);
     } finally {
@@ -77,18 +95,49 @@ export function ReporteCobrarPdf({ empresa, cuentas, detalle }: {
           </div>
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-muted">Un día dentro del período</span>
-            <input type="date" className="sumi-campo" value={fecha} onChange={(e) => setFecha(e.target.value)} />
+            <input type="date" className="sumi-campo" value={fecha} max={hoy} onChange={(e) => setFecha(e.target.value)} />
           </label>
-          <div className="rounded-xl bg-surface-2 px-3 py-2 text-sm">
-            <p className="font-medium text-text">{periodo.etiqueta}</p>
-            <p className="text-xs text-muted">
-              {rep.total.clientes} cliente(s) · {rep.total.documentos} documento(s) · deben {fmtUsd(rep.total.saldo)}
-            </p>
+
+          {/* Vista previa: lo mismo que va a decir el PDF, antes de emitirlo. */}
+          <div className="rounded-xl border border-border bg-surface-2 p-3 text-sm" aria-live="polite">
+            <p className="text-xs font-medium uppercase tracking-wide text-muted">Vista previa</p>
+            <p className="mt-1 font-medium text-text">{lapso}</p>
+            <p className="text-xs text-muted">{queEs}</p>
+            {abonos.error ? (
+              <p role="alert" className="mt-2 text-xs text-danger">No se pudieron leer los abonos: {abonos.error}</p>
+            ) : !listo ? (
+              <p className="mt-2 text-xs text-muted">Calculando la deuda a esa fecha…</p>
+            ) : (
+              <>
+                {rep.filas.length > 0 && (
+                  <ul className="mt-2 max-h-48 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-surface">
+                    {rep.filas.map((x) => (
+                      <li key={x.cliente} className="flex items-center justify-between gap-3 px-2.5 py-1.5 text-xs">
+                        <span className="min-w-0 truncate text-text">{x.cliente}</span>
+                        <span className="shrink-0 tabular-nums font-medium text-text">{fmtUsd(x.saldo)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="mt-2 flex items-baseline justify-between gap-3">
+                  <span className="text-xs text-muted">{rep.total.clientes} cliente(s) · {rep.total.documentos} documento(s)</span>
+                  <span className="text-base font-semibold tabular-nums text-text">{fmtUsd(rep.total.saldo)}</span>
+                </div>
+                <p className="text-xs text-muted">Vencido al {f(corte)}: {fmtUsd(rep.total.vencido)}</p>
+                <p className="mt-2 rounded-lg bg-info/10 px-2 py-1.5 text-xs text-info">
+                  Este monto corresponde al lapso solicitado ({periodo.etiqueta.toLowerCase()}).
+                  {enCurso
+                    ? cuadra ? " Coincide con el Total por Cobrar del panel." : ` El panel muestra ${fmtUsd(totalPanel)}.`
+                    : ` El Total por Cobrar del panel es la deuda de hoy (${fmtUsd(totalPanel)}).`}
+                </p>
+              </>
+            )}
           </div>
-          {rep.total.clientes === 0 && <p className="text-xs text-muted">No hay cuentas pendientes emitidas en ese período.</p>}
+
+          {listo && rep.total.saldo <= CASI_CERO && <p className="text-xs text-muted">No había deuda pendiente a esa fecha.</p>}
           {error && <p role="alert" className="rounded-xl bg-danger/10 px-3 py-2 text-sm text-danger">{error}</p>}
-          <Button icon="report" className="w-full" onClick={descargar} disabled={yendo || !emp || rep.total.clientes === 0}
-            cargando={yendo} textoCargando="Generando…">Descargar PDF</Button>
+          <Button icon="report" className="w-full" onClick={descargar} disabled={yendo || !emp || !listo || rep.total.clientes === 0}
+            cargando={yendo} textoCargando="Generando…">Emitir PDF</Button>
         </div>
       )}
     </PildoraPanel>

@@ -472,7 +472,7 @@ describe("la lista de cuentas lee la clase y el estado de la migración 21", () 
   test("pide clase y estado a la tabla, y si no existen sigue sin ellas", () => {
     // Antes la lista mostraba TODA cuenta como abierta: una liquidada seguia
     // apareciendo en el total a pagar despues de correr la 21.
-    assert.match(db, /consulta\("id, base_imponible, iva, iva_retenido, clase, estado"\)/);
+    assert.match(db, /consulta\("id, base_imponible, iva, iva_retenido, clase, estado(, liquidada_en)?"\)/);
     assert.match(db, /if \(faltaColumna\(r\.error\)\) r = await consulta\("id, base_imponible, iva, iva_retenido"\)/);
   });
 

@@ -10,7 +10,7 @@ import { FormularioCuenta } from "@/components/finanzas/FormularioCuenta";
 import { ImportarCartera } from "@/components/finanzas/ImportarCartera";
 import { useEmpresaActiva } from "@/lib/ux/use-empresa";
 import { listarCuentas, abonar, asignacionesClientes, type Cuenta as CuentaDb, type CuentaDetalle } from "@/lib/finanzas/cuentas-db";
-import { claveCliente, enCartera, porCartera, vendedoresEnCartera, type FiltroCartera } from "@/lib/finanzas/cartera-vendedores";
+import { claveCliente, enCartera, porCartera, resumenCartera, vendedoresEnCartera, type FiltroCartera } from "@/lib/finanzas/cartera-vendedores";
 import { VendedorCliente, VendedorCuenta } from "@/components/finanzas/VendedorCartera";
 import { BotonEliminar, BotonEliminarNota, EliminarCuentasDe, InterruptorEliminar, eliminarHabilitado } from "@/components/finanzas/EliminarCuentas";
 import { leerConfig } from "@/lib/config/config-db";
@@ -275,10 +275,9 @@ function CuentasPorCobrar() {
   // decir cuantas cuentas va a mostrar, y muestra tambien las de debito.
   const porClase = cuentas.reduce<Record<string, number>>(
     (a, c) => { const g = grupoDeClase(c.clase); return { ...a, [g]: (a[g] ?? 0) + 1 }; }, {});
-  const totalSaldo = conSaldo.reduce((a, c) => a + c.saldo, 0);
-  const vencido = conSaldo.filter((c) => c.saldo > 0 && c.dias < 0).reduce((a, c) => a + c.saldo, 0);
-  const porVencer = conSaldo.filter((c) => c.saldo > 0 && c.dias >= 0 && c.dias <= 8).reduce((a, c) => a + c.saldo, 0);
-  const nVencidas = conSaldo.filter((c) => c.saldo > 0 && c.dias < 0).length;
+  // Las mismas cuentas del recuadro por cartera, del reporte PDF y de la
+  // tabla por cliente: una cuenta liquidada ya no se debe.
+  const { total: totalSaldo, vencido, porVencer, vencidas: nVencidas } = resumenCartera(conSaldo);
 
   // La cartera por cliente: una fila con lo que debe, y sus documentos adentro.
   const [buscaCliente, setBuscaCliente] = useState("");
@@ -398,7 +397,7 @@ function CuentasPorCobrar() {
               <InterruptorEliminar empresa={empresaKey} habilitado={habilitadoEliminar}
                 onCambio={(t) => { setExito(t); setRecarga((n) => n + 1); }} />
             )}
-            <ReporteCobrarPdf empresa={empresaKey} cuentas={conSaldo} detalle={[
+            <ReporteCobrarPdf empresa={empresaKey} cuentas={conSaldo} totalPanel={totalSaldo} detalle={[
               filtroClase === "todas" ? "Todas las clases" : `Clase: ${CLASES.find((x) => x.id === filtroClase)?.label ?? filtroClase}`,
               cartera === "todas" ? "Cartera: consolidado" : cartera === "propia" ? `Cartera propia de ${empresaNombre}` : `Vendedores externos${vendedorSel ? `: ${vendedorSel}` : ""}`,
             ]} />

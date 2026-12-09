@@ -6,7 +6,7 @@
 
 export type FiltroCartera = "todas" | "propia" | "externos";
 type ConVendedor = { vendedorExterno: string | null };
-type ConSaldo = ConVendedor & { saldo: number; dias: number };
+type ConSaldo = ConVendedor & { saldo: number; dias: number; estado?: string };
 
 /** ¿La cuenta entra en la cartera elegida? Con un vendedor, solo las suyas. */
 export function enCartera(c: ConVendedor, filtro: FiltroCartera, vendedor = ""): boolean {
@@ -16,10 +16,12 @@ export function enCartera(c: ConVendedor, filtro: FiltroCartera, vendedor = ""):
 }
 
 /** Las cuatro cifras del Resumen de Cartera: lo mismo que mostraban las tarjetas. */
+// Una cuenta liquidada ya no se debe, aunque se haya cerrado con saldo
+// pendiente: la misma regla que la tabla por cliente y el reporte en PDF.
 export function resumenCartera(cs: ConSaldo[]) {
-  const abiertas = cs.filter((c) => c.saldo > 0);
+  const abiertas = cs.filter((c) => c.estado !== "liquidada" && c.saldo > 0);
   return {
-    total: cs.reduce((a, c) => a + c.saldo, 0),
+    total: abiertas.reduce((a, c) => a + c.saldo, 0),
     vencido: abiertas.filter((c) => c.dias < 0).reduce((a, c) => a + c.saldo, 0),
     porVencer: abiertas.filter((c) => c.dias >= 0 && c.dias <= 8).reduce((a, c) => a + c.saldo, 0),
     vencidas: abiertas.filter((c) => c.dias < 0).length,
@@ -48,12 +50,13 @@ export function porCartera<C extends ConSaldo & { contraparte: string }>(cs: C[]
     const k = c.vendedorExterno?.trim() || "";
     grupos.set(k, [...(grupos.get(k) ?? []), c]);
   }
-  const total = cs.reduce((a, c) => a + c.saldo, 0);
+  const deuda = (g: C[]) => g.filter((c) => c.estado !== "liquidada").reduce((a, c) => a + c.saldo, 0);
+  const total = deuda(cs);
   const filas = [...grupos.entries()].map(([k, g]) => ({
     id: k || "propia", nombre: k || nombrePropia, externa: !!k,
     resumen: resumenCartera(g), cuentas: g.length,
     clientes: new Set(g.map((c) => claveCliente(c.contraparte))).size,
-    parte: total ? Math.round((g.reduce((a, c) => a + c.saldo, 0) / total) * 1000) / 10 : 0,
+    parte: total ? Math.round((deuda(g) / total) * 1000) / 10 : 0,
   }));
   return filas.sort((a, b) => Number(a.externa) - Number(b.externa) || b.resumen.total - a.resumen.total);
 }

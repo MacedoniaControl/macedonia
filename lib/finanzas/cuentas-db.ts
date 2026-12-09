@@ -12,6 +12,7 @@ import type { ClaseCuenta, Revision } from "./retencion.ts";
 import { aMonto, CASI_CERO } from "../ux/decimales.ts";
 import { fmtUsd } from "../ux/format.ts";
 import { clienteNormal } from "../inventory/ventas-valery.ts";
+import { todasLasFilas } from "../supabase/paginar.ts";
 import { clienteRecordado, clientesParecidos } from "./cliente-parecido.ts";
 // Las constantes NO se reexportan desde aqui: este archivo es "use server" y
 // solo admite exportar funciones asincronas. Quien las necesite importa
@@ -100,6 +101,8 @@ export type Cuenta = {
   vendedorExterno: string | null;
   /** true = marcado en la cuenta (manda sobre el cliente); false = lo sigue del cliente. */
   vendedorFijo: boolean;
+  /** Día (Venezuela) en que se cerró, si está liquidada. Para la deuda a una fecha pasada. */
+  liquidadaEn: string | null;
 };
 
 export type CuentaNueva = {
@@ -134,8 +137,11 @@ type DesgloseFila = {
   base: number | null; iva: number | null; retenido: number | null;
   /** null = la migracion 21 no corrio todavia y la columna no existe. */
   clase: ClaseCuenta | null; estado: EstadoCuenta | null;
-  vendedor: string | null; vendedorFijo: boolean;
+  vendedor: string | null; vendedorFijo: boolean; liquidadaEn: string | null;
 };
+
+/** Un instante de la base como día de Venezuela (AAAA-MM-DD). */
+const diaCaracas = (ts: string) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Caracas" }).format(new Date(ts));
 
 /**
  * El desglose por cuenta, leido de la tabla.
@@ -149,13 +155,24 @@ async function desgloseDe(
   empresa: string,
   tipo: TipoCuenta,
 ): Promise<Map<number, DesgloseFila>> {
-  const consulta = (columnas: string) =>
-    sb.from("cuentas").select(columnas).eq("empresa_id", empresa).eq("tipo", tipo);
+  // Supabase entrega como máximo 1.000 filas por pedido y corta sin avisar:
+  // con más cuentas, las que quedaban afuera se mostraban abiertas aunque
+  // estuvieran liquidadas. Se pide de a tramos, conservando el error de la
+  // base para saber si falta una columna.
+  const consulta = async (columnas: string) => {
+    const data: unknown[] = [];
+    for (let desde = 0; ; desde += 1000) {
+      const r = await sb.from("cuentas").select(columnas).eq("empresa_id", empresa).eq("tipo", tipo).order("id").range(desde, desde + 999);
+      if (r.error) return { data: null, error: r.error };
+      data.push(...(r.data ?? []));
+      if ((r.data ?? []).length < 1000) return { data, error: null };
+    }
+  };
   // Con la 21 corrida, la clase y el estado se leen de la tabla: una cuenta
   // liquidada tiene que verse liquidada. Sin ella, se piden sin esas columnas.
   // Con la 36, también el vendedor externo de cada cuenta.
-  let r = await consulta("id, base_imponible, iva, iva_retenido, clase, estado, vendedor_externo, vendedor_fijo");
-  if (faltaColumna(r.error)) r = await consulta("id, base_imponible, iva, iva_retenido, clase, estado");
+  let r = await consulta("id, base_imponible, iva, iva_retenido, clase, estado, liquidada_en, vendedor_externo, vendedor_fijo");
+  if (faltaColumna(r.error)) r = await consulta("id, base_imponible, iva, iva_retenido, clase, estado, liquidada_en");
   if (faltaColumna(r.error)) r = await consulta("id, base_imponible, iva, iva_retenido");
   // Sin las columnas el desglose es desconocido: el neto queda igual al total
   // y ninguna cuenta se marca, que es como se comportaba antes de existir.
@@ -171,6 +188,7 @@ async function desgloseDe(
         estado: (c.estado as EstadoCuenta | undefined) ?? null,
         vendedor: (c.vendedor_externo as string | null | undefined) ?? null,
         vendedorFijo: c.vendedor_fijo === true,
+        liquidadaEn: c.liquidada_en ? diaCaracas(String(c.liquidada_en)) : null,
       },
     ]),
   );
@@ -179,12 +197,15 @@ async function desgloseDe(
 export async function listarCuentas(empresa: string, tipo: TipoCuenta): Promise<Cuenta[]> {
   const sb = await createClient();
   const [vista, desgloses] = await Promise.all([
-    sb
+    // Todas, no las primeras 1.000: el total por cobrar se quedaba corto.
+    todasLasFilas((desde, hasta, contar) => sb
       .from("cuentas_saldo")
-      .select("id, tipo, contraparte, documento, monto, abonado, saldo, emitida, vence, dias, nota")
+      .select("id, tipo, contraparte, documento, monto, abonado, saldo, emitida, vence, dias, nota", contar ? { count: "exact" } : undefined)
       .eq("empresa_id", empresa)
       .eq("tipo", tipo)
-      .order("vence"),
+      .order("vence").order("id")
+      .range(desde, hasta))
+      .then((data) => ({ data, error: null }), (e: Error) => ({ data: null, error: e })),
     desgloseDe(sb, empresa, tipo),
   ]);
   if (vista.error) throw new Error(`No se pudieron leer las cuentas: ${vista.error.message}`);
@@ -214,8 +235,26 @@ export async function listarCuentas(empresa: string, tipo: TipoCuenta): Promise<
       saldoNeto: redondear(Number(c.monto) - (retenido ?? 0) - Number(c.abonado)),
       vendedorExterno: d?.vendedor ?? null,
       vendedorFijo: d?.vendedorFijo ?? false,
+      liquidadaEn: d?.liquidadaEn ?? null,
     };
   });
+}
+
+/**
+ * Los abonos hechos DESPUÉS de `corte` (AAAA-MM-DD), para saber cuánto se
+ * debía ese día: el saldo de entonces es el de hoy más lo abonado después.
+ */
+export async function abonosPosterioresA(empresa: string, tipo: TipoCuenta, corte: string): Promise<{ cuentaId: number; monto: number }[]> {
+  const sb = await createClient();
+  const filas = await todasLasFilas<{ id: number; cuenta_id: number; monto: number }>((desde, hasta, contar) => sb
+    .from("abonos")
+    .select("id, cuenta_id, monto, cuentas!inner(empresa_id, tipo)", contar ? { count: "exact" } : undefined)
+    .eq("cuentas.empresa_id", empresa)
+    .eq("cuentas.tipo", tipo)
+    .gt("fecha", corte)
+    .order("id")
+    .range(desde, hasta));
+  return filas.map((a) => ({ cuentaId: Number(a.cuenta_id), monto: Number(a.monto) }));
 }
 
 export async function crearCuenta(
